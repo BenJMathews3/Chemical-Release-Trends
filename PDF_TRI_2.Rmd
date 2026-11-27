@@ -1,6 +1,7 @@
 ---
-title: "Untitled"
+title: "TRI 2"
 output:
+author: "Ben Mathews"
   pdf_document: default
   html_document: default
 date: "`r Sys.Date()`"
