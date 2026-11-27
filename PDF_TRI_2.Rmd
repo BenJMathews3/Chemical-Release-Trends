@@ -1,0 +1,450 @@
+---
+title: "Untitled"
+output:
+  pdf_document: default
+  html_document: default
+date: "`r Sys.Date()`"
+---
+
+```{r}
+# DATA 467: TRI growth-efficiency analysis, 2014-2024
+# Required packages: install.packages(c('dplyr','lmtest','sandwich','emmeans'))
+library(dplyr)
+library(lmtest)
+library(sandwich)
+library(emmeans)
+
+data_folder <- 'C:/Users/Ben/Downloads/DATA projects'
+years <- 2014:2024
+files <- file.path(data_folder, paste0(years, '_us.csv'))
+check <- data.frame(year=years, filename=basename(files), exists=file.exists(files))
+print(check)
+if (!all(check$exists)) stop('Missing required files: ', paste(check$filename[!check$exists],collapse=', '), '\nPut them in: ', data_folder)
+
+# The supplied TRI files use numbered, human-readable column names.
+# Match using the underlying EPA column number and verify its description.
+expected <- c(year='YEAR', facility='FRS ID', state='ST', sector='INDUSTRY SECTOR CODE',
+              chemical='TRI CHEMICAL/COMPOUND ID', caa='CLEAN AIR ACT CHEMICAL',
+              form='FORM TYPE', unit='UNIT OF MEASURE', release='TOTAL RELEASES',
+              waste='PRODUCTION WSTE', ratio='PRODUCTION RATIO')
+position <- c(year=1, facility=3, state=8, sector=22, chemical=39, caa=42,
+              form=49, unit=50, release=107, waste=119, ratio=122)
+
+read_tri <- function(path) {
+  # read only selected columns to reduce memory usage
+  header <- names(read.csv(path, nrows=0, check.names=FALSE))
+  if (length(header) < max(position)) stop('Unexpected number of columns in ',basename(path))
+  for (nm in names(position)) {
+    actual <- toupper(header[position[[nm]]])
+    if (!grepl(expected[[nm]], actual, fixed=TRUE))
+      stop('Unexpected column at position ',position[[nm]],' in ',basename(path),': ',actual)
+  }
+  classes <- rep('NULL',length(header))
+  classes[position] <- 'character'
+  x <- read.csv(path, check.names=FALSE, colClasses=classes, stringsAsFactors=FALSE)
+  names(x) <- names(position)
+  x$year <- as.integer(substr(basename(path),1,4))
+  x
+}
+
+raw <- bind_rows(lapply(files,read_tri))
+print(table(raw$year))
+raw3 <- raw %>%
+  mutate(caa=toupper(trimws(caa)), form=toupper(trimws(form)),
+         unit=toupper(trimws(unit)), sector=trimws(sector),
+         waste=suppressWarnings(as.numeric(gsub(',', '', waste))),
+         release=suppressWarnings(as.numeric(gsub(',', '', release))),
+         ratio=suppressWarnings(as.numeric(gsub(',', '', ratio)))) %>%
+  filter(caa=='YES',form=='R',unit=='POUNDS',sector %in% c('325','332','324'),
+         !is.na(facility),nzchar(facility))
+print(raw3 %>% count(sector,name='report_count'))
+
+facility_data <- raw3 %>%
+  group_by(facility,year,sector,state) %>%
+  summarise(waste=sum(waste,na.rm=TRUE),release=sum(release,na.rm=TRUE),
+            ratio=if(all(is.na(ratio))) NA_real_ else mean(ratio,na.rm=TRUE),
+            n_chemicals=n_distinct(chemical),.groups='drop') %>%
+  filter(is.finite(ratio),ratio>0,is.finite(waste),is.finite(release),
+         waste>=0,release>=0) %>%
+  mutate(industry=factor(sector,levels=c('325','332','324'),
+                         labels=c('Chemicals','Fabricated Metals','Petroleum')),
+         year=factor(year),log_ratio=log(ratio),log_waste=log1p(waste),
+         log_release=log1p(release),
+         facility_industry=paste(facility,sector,sep='_'))
+cat('\nFacility-year observations:\n')
+print(facility_data %>% count(industry,year))
+print(facility_data %>% group_by(industry) %>% summarise(
+  n=n(),facilities=n_distinct(facility),median_ratio=median(ratio),
+  median_waste=median(waste),median_release=median(release),.groups='drop'))
+
+waste_full <- lm(log_waste ~ log_ratio*industry+year+log1p(n_chemicals),data=facility_data)
+release_full <- lm(log_release ~ log_ratio*industry+year+log1p(n_chemicals),data=facility_data)
+waste_reduced <- update(waste_full,~ . - log_ratio:industry)
+release_reduced <- update(release_full,~ . - log_ratio:industry)
+report_model <- function(model,reduced,name) {
+  cat('\n========== ',name,' ==========\n',sep='')
+  print(summary(model))
+  V <- vcovCL(model,cluster=facility_data$facility_industry,type='HC1')
+  cat('\nFacility-clustered coefficient tests:\n')
+  print(coeftest(model,vcov.=V))
+  cat('\nCluster-robust interaction test:\n')
+  print(waldtest(reduced,model,vcov=function(x) vcovCL(x,cluster=facility_data$facility_industry,type='HC1'),test='F'))
+  cat('\nBreusch-Pagan test:\n')
+  print(bptest(model))
+}
+report_model(waste_full,waste_reduced,'Waste')
+report_model(release_full,release_reduced,'Releases')
+
+# Choose 2019 as a common reference year; change if desired.
+reference_year <- '2019'
+stopifnot(reference_year %in% levels(facility_data$year))
+newdata <- data.frame(industry=factor(c('Chemicals','Fabricated Metals','Petroleum'),
+                                       levels=levels(facility_data$industry)),
+                      log_ratio=log(1.10),
+                      year=factor(reference_year,levels=levels(facility_data$year)),
+                      n_chemicals=median(facility_data$n_chemicals))
+compare <- function(model,outcome) {
+  V <- vcovCL(model,cluster=facility_data$facility_industry,type='HC1')
+  # Cluster-robust confidence intervals for linear predictor
+  X <- model.matrix(delete.response(terms(model)),newdata,
+                    contrasts.arg=model$contrasts)
+  fit <- as.vector(X %*% coef(model))
+  se <- sqrt(diag(X %*% V %*% t(X)))
+  z <- qnorm(.975)
+  data.frame(industry=newdata$industry,outcome=outcome,
+             estimated_burden=pmax(0,expm1(fit)),
+             lower=pmax(0,expm1(fit-z*se)),upper=pmax(0,expm1(fit+z*se)))
+}
+comparison <- bind_rows(compare(waste_full,'Production waste'),
+                        compare(release_full,'Total releases'))
+print(comparison)
+write.csv(comparison,file.path(data_folder,'tri_industry_comparison.csv'),row.names=FALSE)
+for (m in list(waste_full,release_full)) {
+  V <- vcovCL(m,cluster=facility_data$facility_industry,type='HC1')
+  cat('\nCluster-robust pairwise comparisons at 1.10:\n')
+  print(pairs(emmeans(m,~industry,at=list(log_ratio=log(1.10),
+       year=reference_year,n_chemicals=median(facility_data$n_chemicals)),
+       vcov.=V),adjust='holm'))
+}
+pdf(file.path(data_folder,'tri_model_diagnostics.pdf'),width=9,height=7)
+for (m in list(waste_full,release_full)) {
+  par(mfrow=c(2,2));plot(m,which=c(1,2,3,5))
+}
+dev.off()
+cat('\nInfluential cases (Cook distance > 4/n):\n')
+print(data.frame(outcome=c('waste','release'),
+  n_influential=c(sum(cooks.distance(waste_full)>4/nobs(waste_full)),
+                  sum(cooks.distance(release_full)>4/nobs(release_full)))))
+# Caveat: back-transformed fitted log means are not unbiased estimates of arithmetic mean waste.
+# TRI production ratio is a proxy for activity change, not physical production output.
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r}
+
+library(ggplot2)
+library(dplyr)
+
+# Consistent poster colors
+industry_colors <- c(
+  "Chemicals" = "#2878B5",
+  "Fabricated Metals" = "#E69F00",
+  "Petroleum" = "#009E73"
+)
+
+# Predicted environmental burdens at production ratio = 1.10
+results <- data.frame(
+  industry = rep(
+    c("Chemicals", "Fabricated Metals", "Petroleum"), 2
+  ),
+  outcome = rep(
+    c("Production Waste", "Total Releases"), each = 3
+  ),
+  estimate = c(
+    7564.18, 15641.49, 42.58,
+    953.35, 200.93, 24.80
+  ),
+  lower = c(
+    6658.29, 14124.69, 33.47,
+    856.84, 174.13, 20.04
+  ),
+  upper = c(
+    8593.30, 17321.16, 54.11,
+    1060.71, 231.84, 30.65
+  )
+)
+
+results$industry <- factor(
+  results$industry,
+  levels = c("Chemicals", "Fabricated Metals", "Petroleum")
+)
+
+# Shared theme for all poster figures
+poster_theme <- theme_minimal(base_size = 15) +
+  theme(
+    plot.title = element_text(face = "bold", size = 19),
+    plot.subtitle = element_text(size = 12),
+    axis.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank(),
+    legend.position = "none"
+  )
+```
+```{r}
+
+waste_data <- results %>%
+  filter(outcome == "Production Waste")
+
+p1 <- ggplot(
+  waste_data,
+  aes(x = industry, y = estimate, fill = industry)
+) +
+  geom_col(width = 0.65) +
+  geom_errorbar(
+    aes(ymin = lower, ymax = upper),
+    width = 0.2,
+    linewidth = 0.8
+  ) +
+  scale_fill_manual(values = industry_colors) +
+  scale_y_continuous(
+    labels = scales::comma,
+    expand = expansion(mult = c(0, 0.12))
+  ) +
+  labs(
+    title = "Predicted Production-Related Waste",
+    subtitle = "Production ratio = 1.10 | 95% confidence intervals",
+    x = "Industry",
+    y = "Predicted Waste (lbs)"
+  ) +
+  poster_theme
+
+print(p1)
+
+ggsave(
+  "Figure1_Waste.png",
+  p1, width = 10, height = 6, dpi = 300
+)
+
+```
+```{r}
+
+release_data <- results %>%
+  filter(outcome == "Total Releases")
+
+p2 <- ggplot(
+  release_data,
+  aes(x = industry, y = estimate, fill = industry)
+) +
+  geom_col(width = 0.65) +
+  geom_errorbar(
+    aes(ymin = lower, ymax = upper),
+    width = 0.2,
+    linewidth = 0.8
+  ) +
+  scale_fill_manual(values = industry_colors) +
+  scale_y_continuous(
+    labels = scales::comma,
+    expand = expansion(mult = c(0, 0.12))
+  ) +
+  labs(
+    title = "Predicted Chemical Releases",
+    subtitle = "Production ratio = 1.10 | 95% confidence intervals",
+    x = "Industry",
+    y = "Predicted Releases (lbs)"
+  ) +
+  poster_theme
+
+print(p2)
+
+ggsave(
+  "Figure2_Releases.png",
+  p2, width = 10, height = 6, dpi = 300
+)
+
+```
+```{r}
+
+sample_data <- data.frame(
+  industry = factor(
+    c("Chemicals", "Fabricated Metals", "Petroleum"),
+    levels = names(industry_colors)
+  ),
+  observations = c(28561, 21982, 6829)
+)
+
+p3 <- ggplot(
+  sample_data,
+  aes(x = industry, y = observations, fill = industry)
+) +
+  geom_col(width = 0.65) +
+  geom_text(
+    aes(label = scales::comma(observations)),
+    vjust = -0.5,
+    size = 5
+  ) +
+  scale_fill_manual(values = industry_colors) +
+  scale_y_continuous(
+    labels = scales::comma,
+    expand = expansion(mult = c(0, 0.15))
+  ) +
+  labs(
+    title = "Facility-Year Observations by Industry",
+    subtitle = "EPA Toxic Release Inventory, 2014-2024",
+    x = "Industry",
+    y = "Number of Observations"
+  ) +
+  poster_theme
+
+print(p3)
+
+ggsave(
+  "Figure3_SampleSize.png",
+  p3, width = 10, height = 6, dpi = 300
+)
+
+```
+
+```{r}
+
+test_data <- data.frame(
+  outcome = c(
+    "Production Waste",
+    "Total Releases"
+  ),
+  p_value = c(0.6356, 0.6364)
+)
+
+p4 <- ggplot(
+  test_data,
+  aes(x = outcome, y = p_value)
+) +
+  geom_col(
+    fill = "#2878B5",
+    width = 0.55
+  ) +
+  geom_hline(
+    yintercept = 0.05,
+    linetype = "dashed",
+    color = "red",
+    linewidth = 1
+  ) +
+  geom_text(
+    aes(label = paste0("p = ", round(p_value, 4))),
+    vjust = -0.6,
+    size = 5
+  ) +
+  scale_y_continuous(
+    limits = c(0, 0.8),
+    breaks = seq(0, 0.8, 0.1)
+  ) +
+  labs(
+    title = "Industry Differences in Growth Relationships",
+    subtitle = "Cluster-robust joint interaction tests",
+    x = "Environmental Outcome",
+    y = "P-value"
+  ) +
+  poster_theme
+
+print(p4)
+
+ggsave(
+  "Figure4_Interactions.png",
+  p4, width = 10, height = 6, dpi = 300
+)
+
+```
+```{r regression_diagnostics, fig.width=12, fig.height=9}
+library(ggplot2)
+library(dplyr)
+library(lmtest)
+library(sandwich)
+
+# Confirm models are available
+stopifnot(
+  exists("waste_full"),
+  exists("release_full"),
+  exists("facility_data")
+)
+
+# Models to diagnose
+models <- list(
+  "Production Waste" = waste_full,
+  "Total Releases" = release_full
+)
+
+# ------------------------------------
+# FUNCTION: REGRESSION DIAGNOSTICS
+# ------------------------------------
+
+diagnose_model <- function(model, model_name) {
+
+  cat("\n================================\n")
+  cat("DIAGNOSTICS:", model_name, "\n")
+  cat("================================\n")
+
+  # 1. Model fit
+  model_summary <- summary(model)
+
+  cat("\nR-SQUARED:\n")
+  print(model_summary$r.squared)
+
+  cat("\nADJUSTED R-SQUARED:\n")
+  print(model_summary$adj.r.squared)
+
+  cat("\nRESIDUAL STANDARD ERROR:\n")
+  print(model_summary$sigma)
+
+  # 2. Heteroskedasticity
+  cat("\nBREUSCH-PAGAN TEST:\n")
+  print(bptest(model))
+
+  # 3. Residual normality
+  cat("\nRESIDUAL SUMMARY:\n")
+  print(summary(residuals(model)))
+
+  # 4. Influential observations
+  cooks <- cooks.distance(model)
+  threshold <- 4 / nobs(model)
+
+  cat("\nCOOK'S DISTANCE:\n")
+  cat("Threshold:", threshold, "\n")
+  cat("Influential observations:",
+      sum(cooks > threshold, na.rm = TRUE), "\n")
+
+  # 5. Cluster-robust standard errors
+  cat("\nCLUSTER-ROBUST COEFFICIENTS:\n")
+
+  V <- vcovCL(
+    model,
+    cluster = facility_data$facility_industry,
+    type = "HC1"
+  )
+
+  print(coeftest(model, vcov. = V))
+
+  # 6. Standard diagnostic plots
+  par(mfrow = c(2, 2))
+
+  plot(
+    model,
+    which = c(1, 2, 3, 5),
+    main = model_name
+  )
+
+  par(mfrow = c(1, 1))
+}
+
+# Run diagnostics for both models
+for (name in names(models)) {
+  diagnose_model(models[[name]], name)
+}
+```
+
+```
+You can also embed plots, for example:
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.

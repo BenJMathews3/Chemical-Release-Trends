@@ -1,0 +1,326 @@
+---
+title: "Data 467 Code"
+author: "Aakanksha Adya"
+date: "2026-04-09"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## IMPORT DATA -------------
+
+```{r}
+
+library(dplyr)
+library(ggplot2)
+
+emissions_old <- read.csv("2024_us.csv")
+
+```
+
+## DATA CLEANING ---------------
+
+```{r}
+
+# RENAME COLUMNS --------------------
+
+emissions <- emissions_old %>%
+  select('X1..YEAR', 'X3..FRS.ID', 'X8..ST', 'X22..INDUSTRY.SECTOR.CODE', 'X39..TRI.CHEMICAL.COMPOUND.ID', 'X42..CLEAN.AIR.ACT.CHEMICAL', 'X49..FORM.TYPE', 'X65..ON.SITE.RELEASE.TOTAL', 'X122..8.9...PRODUCTION.RATIO')
+
+emissions <- emissions %>%
+  rename('YEAR' = 'X1..YEAR',
+         'FRS_ID' = 'X3..FRS.ID',
+         'STATE' = 'X8..ST',
+         'INDUSTRY_SECTOR_CODE' = 'X22..INDUSTRY.SECTOR.CODE',
+         'CHEMICAL_ID' = 'X39..TRI.CHEMICAL.COMPOUND.ID',
+         'CLEAN_AIR_ACT' = 'X42..CLEAN.AIR.ACT.CHEMICAL',
+         'FORM_TYPE' = 'X49..FORM.TYPE',
+         'ON_SITE_RELEASE' = 'X65..ON.SITE.RELEASE.TOTAL',
+         'PROD_RATIO' = 'X122..8.9...PRODUCTION.RATIO')
+
+# FIX COLUMN TYPES ---------------------
+
+emissions <- emissions %>%
+  mutate(FRS_ID = as.character(FRS_ID), STATE = as.factor(STATE), INDUSTRY_SECTOR_CODE = as.factor(INDUSTRY_SECTOR_CODE))
+
+# FILTER FOR CLEAN AIR ACT CHEMICALS -----------------
+
+clean_emissions <- emissions %>%
+  filter(CLEAN_AIR_ACT == 'YES', FORM_TYPE == 'R') %>%
+  arrange(FRS_ID)
+
+# GROUP BY FACILITY AND SUM TOTAL RELEASE ----------------
+
+facility_df <- clean_emissions %>%
+  group_by(FRS_ID, INDUSTRY_SECTOR_CODE, STATE) %>%
+  summarise(
+    total_release = sum(ON_SITE_RELEASE, na.rm = TRUE),
+    n_chemicals = n_distinct(CHEMICAL_ID),
+    prod_ratio = mean(PROD_RATIO, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+facility_df <- facility_df %>%
+  mutate(log_release = log(total_release + 1))
+
+# REMOVE ZEROS FOR INACTIVE FACILITIES ----------------
+
+facility_df <- facility_df %>%
+  filter(total_release > 0, prod_ratio > 0)
+
+# RESTRICT TO US STATES ONLY (NO TERRITORIES) ----
+
+facility_df <- facility_df %>%
+  filter(!STATE %in% c("VI", "GU", "MP", "PR", "DC")) %>%
+  mutate(STATE = droplevels(STATE))
+
+head(facility_df)
+
+```
+
+## SELECT TOP INDUSTRY SECTORS (OVER 250 FACILITIES) ----
+
+```{r}
+
+industry_top_over250 <- facility_df %>%
+  filter(INDUSTRY_SECTOR_CODE %in% c(325, 322, 327, 326, 331, 324, 333, 4247, 321))
+
+head(industry_top_over250)
+
+```
+
+## EXPLORATORY DATA ANALYSIS ----------------
+
+### HISTOGRAMS
+
+```{r}
+
+# TOTAL RELEASE
+
+hist(industry_top_over250$total_release, main = 'Total Release', xlab='Total Release (lbs)')
+
+# LOG RELEASE
+hist(industry_top_over250$log_release, main = 'Log(Total Release)', xlab='Log(Total Release) (lbs)')
+
+# LOG(PROD_RATIO)
+
+hist(log(industry_top_over250$prod_ratio[industry_top_over250$prod_ratio > 0]), main = 'Log(Production Ratio)', xlab = 'Log(Production Ratio)')
+
+# N_CHEMICALS
+
+hist(industry_top_over250$n_chemicals, main = 'Number of CAA Chemicals per Facility', xlab = 'Number of Chemicals')
+
+```
+
+### BAR CHARTS
+
+```{r}
+
+# FACILITY COUNTS BY STATE
+
+industry_top_over250 %>%
+  count(STATE) %>%
+  arrange(desc(n)) %>%
+  mutate(STATE = reorder(STATE, n)) %>%
+  ggplot(aes(x = n, y = STATE)) +
+  geom_col(fill = 'blue') + 
+  labs(title = 'Facilites per State', x = 'Count', y = 'State') +
+  theme_minimal()
+
+# FACILITY COUNTS BY INDUSTRY SECTOR
+
+industry_top_over250 %>%
+  count(INDUSTRY_SECTOR_CODE) %>%
+  arrange(desc(n)) %>%
+  mutate(INDUSTRY_SECTOR_CODE = reorder(INDUSTRY_SECTOR_CODE, n)) %>%
+  ggplot(aes(x = n, y = INDUSTRY_SECTOR_CODE)) +
+  geom_col(fill = 'steelblue') +
+  labs(title = 'Facilities per Industry Sector', x = 'Count', y = 'Industry Sector Code') +
+  theme_minimal()
+
+```
+
+### BOXPLOTS
+
+```{r}
+
+industry_top_over250 %>%
+  mutate(INDUSTRY_SECTOR_CODE = reorder(INDUSTRY_SECTOR_CODE, log_release, median, na.rm = TRUE)) %>%
+  ggplot(aes(x = log_release, y = INDUSTRY_SECTOR_CODE)) + geom_boxplot(outlier.alpha = 0.2, fill="steelblue", alpha = 0.6) + labs(title = "Log Release by Industry Sector", y = "Industry Sector", x = "Log Chemicals Released") + theme_minimal()
+
+```
+
+### SCATTERPLOTS
+
+```{r}
+
+# LOG RELEASE VS. LOG N_CHEMICALS
+
+industry_top_over250 %>%
+  ggplot(aes(x = log(n_chemicals), y = log_release)) +
+  geom_point(alpha = 0.2, pch = 16) +
+  labs(
+    title = "Log Release vs Log N Chemicals",
+    x     = "log(n_chemicals)",
+    y     = "log(Total Release + 1)"
+  ) +
+  theme_minimal()
+
+# LOG RELEASE VS. LOG(PROD_RATIO)
+
+industry_top_over250 %>%
+  filter(total_release > 0, prod_ratio > 0) %>%
+  ggplot(aes(x = log(prod_ratio), y = log_release)) +
+  geom_point(alpha = 0.2, pch = 16) +
+  labs(
+    title = "Log Release vs Log Production Ratio",
+    x     = "log(Production Ratio)",
+    y     = "log(Total Release + 1)"
+  ) +
+  theme_minimal()
+
+
+```
+
+### SUPPLEMENTAL PLOTS
+
+```{r}
+
+industry_top_over250 %>%
+  filter(prod_ratio > 0, prod_ratio < 5) %>%
+  ggplot(aes(x = prod_ratio)) +
+  geom_histogram(bins = 100, fill = "steelblue") +
+  geom_vline(xintercept = 1, color = "red", linetype = "dashed") +
+  labs(
+    title = "Distribution of Production Ratio",
+    x = "Production Ratio",
+    y = "Count"
+  ) +
+  theme_minimal()
+
+```
+
+## LINEAR MODEL ---------
+
+```{r}
+
+# CREATE LINEAR MODEL
+
+lin_mod_250 <- lm(log_release ~ n_chemicals + prod_ratio + STATE + INDUSTRY_SECTOR_CODE, data=industry_top_over250)
+
+summary(lin_mod_250)
+
+```
+
+# ANOVA ----------
+
+```{r}
+
+# NO STATE
+
+linmod_no_state <- lm(log_release ~ n_chemicals + prod_ratio + INDUSTRY_SECTOR_CODE, data=industry_top_over250)
+
+anova(linmod_no_state, lin_mod_250)
+
+# NO INDUSTRY SECTOR
+
+linmod_no_sector <- lm(log_release ~ n_chemicals + prod_ratio + STATE, data=industry_top_over250)
+
+anova(linmod_no_sector, lin_mod_250)
+
+# NO PROD_RATIO
+
+linmod_no_prod <- lm(log_release ~ n_chemicals + STATE + INDUSTRY_SECTOR_CODE, data=industry_top_over250)
+
+anova(linmod_no_prod, lin_mod_250)
+
+# NO N_CHEMICALS
+
+linmod_no_chem <- lm(log_release ~ STATE + prod_ratio + INDUSTRY_SECTOR_CODE, data=industry_top_over250)
+
+anova(linmod_no_chem, lin_mod_250)
+
+```
+# Confidence Intervals ----------
+
+```{r}
+head(confint(linmod_no_prod))
+head(confint(lin_mod_250))
+```
+
+# DIAGNOSTICS ---------
+
+```{r}
+
+# CHECK COLLINEARITY
+
+vif(lin_mod_250)
+
+# RESIDUAL VS FITTED
+
+plot(residuals(lin_mod_250) ~ fitted(lin_mod_250), xlab= "Fitted", ylab="Residuals", main = "Fitted vs. Residuals")
+abline(h=0)
+
+# QQ PLOT
+
+resids <- residuals(lin_mod_250)
+
+qqnorm(resids)
+qqline(resids, col = "red")
+```
+
+```{r}
+vif(linmod_no_prod)
+plot(residuals(linmod_no_prod) ~ fitted(linmod_no_prod), xlab= "Fitted", ylab="Residuals", main = "Fitted vs. Residuals")
+abline(h=0)
+
+# QQ PLOT
+
+resids2 <- residuals(linmod_no_prod)
+
+qqnorm(resids2)
+qqline(resids2, col = "red")
+```
+```{r}
+library(car)
+fr <- industry_top_over250 %>%
+  filter(STATE %in% c("AZ", "CO", "AR", "CT", "HI", "DE", "ID", "MA", "KS", "KY", "MD", "ME", "MS", "MT", "MN", "ND", 
+                      "NM", "NE", "NV", "NH", "NJ", "RI", "VT", "WA", "OR", "UT", "SD", "VA", "WV"))
+linmod_fr <-  lm(log_release ~ n_chemicals + STATE + INDUSTRY_SECTOR_CODE, data=fr)
+vif(linmod_fr)
+plot(residuals(linmod_fr) ~ fitted(linmod_fr), xlab= "Fitted", ylab="Residuals", main = "Fitted vs. Residuals")
+abline(h=0)
+
+# QQ PLOT
+
+resids3 <- residuals(linmod_fr)
+
+qqnorm(resids3)
+qqline(resids3, col = "red")
+```
+#GLM ---
+
+```{r}
+#AIC(linmod_fr, linmod_no_prod, lin_mod_250)
+#BIC(linmod_fr, linmod_no_prod, lin_mod_250)
+library(lme4)
+mixed_effect_model <-lmer( log_release ~ n_chemicals + (1 | STATE) + (1 | INDUSTRY_SECTOR_CODE), data = fr)
+#mixed_effect_model2 <-lmer( log_release ~ n_chemicals + STATE + (1 | INDUSTRY_SECTOR_CODE), data = fr)
+#mixed_effect_model3 <- lmer( log_release ~ n_chemicals + (1 | STATE) + INDUSTRY_SECTOR_CODE, data = fr)
+#summary(mixed_effect_model3)
+#summary(mixed_effect_model2)
+summary(mixed_effect_model)
+```
+
+#GLM DIAGNOSTICS ---
+
+```{r}
+residglm <- residuals(mixed_effect_model)
+fittedglm <- fitted(mixed_effect_model)
+plot(fittedglm, residglm, main = "Fitted Vs. Residual Mixed", ylab = "Fitted", xlab = "Residual")
+abline(h=0, col = "red")
+qqnorm(residglm)
+qqline(residglm, col = "red")
+```
