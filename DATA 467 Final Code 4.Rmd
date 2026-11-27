@@ -1,6 +1,6 @@
 ---
 title: "Data 467 Code"
-author: "Aakanksha Adya"
+author: "Ben Mathews and Aakanksha Adya"
 date: "2026-04-09"
 output: pdf_document
 ---
